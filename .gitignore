@@ -8,7 +8,7 @@
 **/*.tar.gz
 **/playground
 **/wandb
-test*
+/test*
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -19,7 +19,7 @@ tensorflow/my_graph/*
 .idea/
 # C extensions
 *.so
-data
+/data/
 sft/output/*
 sft/data/*
 
