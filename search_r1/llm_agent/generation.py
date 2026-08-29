@@ -1,5 +1,7 @@
 import torch
 import re
+import random
+import time
 from collections import defaultdict
 import os
 from typing import List, Dict, Any, Tuple
@@ -9,6 +11,11 @@ from verl import DataProto
 from verl.utils.tracking import Tracking
 import shutil
 import requests
+
+
+class RetrievalError(RuntimeError):
+    """Raised when the retriever is unavailable or returns an invalid payload."""
+
 
 @dataclass
 class GenerationConfig:
@@ -21,6 +28,11 @@ class GenerationConfig:
     no_think_rl: bool=False
     search_url: str = None
     topk: int = 3
+    search_connect_timeout: float = 3.0
+    search_read_timeout: float = 20.0
+    search_max_retries: int = 3
+    search_retry_backoff: float = 0.5
+    search_failure_mode: str = "observation"
 
 class LLMGenerationManager:
     def __init__(
@@ -34,6 +46,13 @@ class LLMGenerationManager:
         self.actor_rollout_wg = actor_rollout_wg
         self.config = config
         self.is_validation = is_validation
+        self.search_session = requests.Session()
+
+        if self.config.search_failure_mode not in {"observation", "raise"}:
+            raise ValueError(
+                "search_failure_mode must be either 'observation' or 'raise', "
+                f"got {self.config.search_failure_mode!r}"
+            )
 
         self.tensor_fn = TensorHelper(TensorConfig(
             pad_token_id=tokenizer.pad_token_id,
@@ -61,9 +80,9 @@ class LLMGenerationManager:
         # print(f"[DEBUG] Raw responses_str: {responses_str[:5]}\n[DEBUG] Postprocessed responses_str: {[resp.split('</search>')[0] + '</search>' if '</search>' in resp else resp.split('</answer>')[0] + '</answer>' if '</answer>' in resp else resp for resp in responses_str[:5]]}")
 
         responses_str = [resp.split('</search>')[0] + '</search>\n'
-                 if '</search>' in resp 
+                 if '</search>' in resp
                  else resp.split('</answer>')[0] + '</answer>'
-                 if '</answer>' in resp 
+                 if '</answer>' in resp
                  else resp
                  for resp in responses_str]
 
@@ -176,6 +195,11 @@ class LLMGenerationManager:
             if active_batch size is not divisible by num_gpus, pad with first sequence
             then remove padding from output
         """
+        # Per-turn log-probs are discarded by the agent loop. They are computed
+        # once, for the complete flattened trajectory, in RayPPOTrainer.fit().
+        active_batch.meta_info = dict(active_batch.meta_info or {})
+        active_batch.meta_info['recompute_log_prob'] = False
+
         num_gpus = self.config.num_gpus
         if num_gpus <= 1:
             return self.actor_rollout_wg.generate_sequences(active_batch)
@@ -198,6 +222,8 @@ class LLMGenerationManager:
             padded_batch[k] = torch.cat([v, pad_sequence], dim=0)
 
         padded_active_batch = DataProto.from_dict(padded_batch)
+        padded_active_batch.meta_info.update(active_batch.meta_info)
+        padded_active_batch.meta_info['recompute_log_prob'] = False
         for key in padded_active_batch.batch.keys():
             padded_active_batch.batch[key] = padded_active_batch.batch[key].long()
 
@@ -238,6 +264,10 @@ class LLMGenerationManager:
         # valid_action_stats[i] = 第 i 条 rollout 中，模型输出了多少次“合法 action”
         valid_search_stats = torch.zeros(gen_batch.batch['input_ids'].shape[0], dtype=torch.int)
         # valid_search_stats[i] = 第 i 条 rollout 中，模型触发了多少次“有效搜索” 说要搜索是“true”,不搜索就是false
+        search_success_stats = torch.zeros(gen_batch.batch['input_ids'].shape[0], dtype=torch.int)
+        # search_success_stats[i] = 第 i 条 rollout 中检索服务成功返回了多少次
+        search_attempt_stats = torch.zeros(gen_batch.batch['input_ids'].shape[0], dtype=torch.int)
+        # search_attempt_stats[i] = 第 i 条 rollout 中实际调用检索服务多少次
 
         # 长度 = batch_size，一条 rollout 对应一个位置，都是 trajectory 级别（sample-level）统计
         active_num_list = [active_mask.sum().item()] # “只有一个值的 Tensor”变成普通的 Python 数字
@@ -286,7 +316,7 @@ class LLMGenerationManager:
 
             # 调用search engine，返回所有exmaple的 【docs、是否成功、action是否合理、是否是search动作】 的列表
             # Execute in environment and process observations
-            next_obs, dones, valid_action, is_search, _ = self.execute_predictions(
+            next_obs, dones, valid_action, is_search, search_attempted, search_success, _ = self.execute_predictions(
                 responses_str, self.tokenizer.pad_token, active_mask
             )
             # print(f"active_mask: {active_mask.cpu().detach()[:5]}")
@@ -311,6 +341,8 @@ class LLMGenerationManager:
             turns_stats[curr_active_mask] += 1
             valid_action_stats += torch.tensor(valid_action, dtype=torch.int)
             valid_search_stats += torch.tensor(is_search, dtype=torch.int)
+            search_attempt_stats += torch.tensor(search_attempted, dtype=torch.int)
+            search_success_stats += torch.tensor(search_success, dtype=torch.int)
 
             # 处理observation，先右填充编码，再进行max_obs_length截断
             next_obs_ids = self._process_next_obs(next_obs)
@@ -354,7 +386,7 @@ class LLMGenerationManager:
             responses_ids, responses_str = self.tensor_fn._example_level_pad(responses_ids, responses_str, active_mask)
 
             # # Execute in environment and process observations
-            _, dones, valid_action, is_search, _ = self.execute_predictions(
+            _, dones, valid_action, is_search, search_attempted, search_success, _ = self.execute_predictions(
                 responses_str, self.tokenizer.pad_token, active_mask, do_search=False
             )
 
@@ -363,6 +395,8 @@ class LLMGenerationManager:
             active_num_list.append(active_mask.sum().item())
             valid_action_stats += torch.tensor(valid_action, dtype=torch.int)
             valid_search_stats += torch.tensor(is_search, dtype=torch.int)
+            search_attempt_stats += torch.tensor(search_attempted, dtype=torch.int)
+            search_success_stats += torch.tensor(search_success, dtype=torch.int)
             
 
             original_right_side = self._update_right_side(
@@ -374,6 +408,8 @@ class LLMGenerationManager:
         meta_info['active_mask'] = active_mask.tolist()
         meta_info['valid_action_stats'] = valid_action_stats.tolist()
         meta_info['valid_search_stats'] = valid_search_stats.tolist()
+        meta_info['search_attempt_stats'] = search_attempt_stats.tolist()
+        meta_info['search_success_stats'] = search_success_stats.tolist()
         # meta_info['all_search_results'] = all_search_results
         
         print("ACTIVE_TRAJ_NUM:", active_num_list)
@@ -413,7 +449,13 @@ class LLMGenerationManager:
         
         return final_output
 
-    def execute_predictions(self, predictions: List[str], pad_token: str, active_mask=None, do_search=True) -> List[str]:
+    def execute_predictions(
+        self,
+        predictions: List[str],
+        pad_token: str,
+        active_mask=None,
+        do_search=True,
+    ) -> Tuple[List[str], List[int], List[int], List[int], List[int], List[int], List[str]]:
         """
         Execute predictions across multiple environments.
         NOTE: the function is the actual `step` function in the environment
@@ -429,13 +471,15 @@ class LLMGenerationManager:
         """
         cur_actions, contents = self.postprocess_predictions(predictions)
         next_obs, dones, valid_action, is_search = [], [], [], []
+        search_attempted, search_success = [], []
         
         search_queries = [content for action, content in zip(cur_actions, contents) if action == 'search']
         if do_search:
-            search_results = self.batch_search(search_queries)
+            search_results, search_status = self.batch_search(search_queries)
             assert len(search_results) == sum([1 for action in cur_actions if action == 'search'])
         else:
             search_results = [''] * sum([1 for action in cur_actions if action == 'search'])
+            search_status = [False] * len(search_results)
 
         # Store original search results before they get consumed
         original_search_results = search_results.copy()
@@ -447,18 +491,26 @@ class LLMGenerationManager:
                 dones.append(1)
                 valid_action.append(0)
                 is_search.append(0)
+                search_attempted.append(0)
+                search_success.append(0)
             else:
                 if action == 'answer':
                     next_obs.append('')
                     dones.append(1)
                     valid_action.append(1)
                     is_search.append(0)
+                    search_attempted.append(0)
+                    search_success.append(0)
                 elif action == 'search':
                     # next_obs.append(f'\n\n<information>{search_results.pop(0).strip()}</information>\n\n')
-                    next_obs.append(f'<information>{search_results.pop(0).strip()}\n</information>\n')
+                    result = search_results.pop(0)
+                    succeeded = search_status.pop(0)
+                    next_obs.append(f'<information>{result.strip()}\n</information>\n')
                     dones.append(0)
                     valid_action.append(1)
                     is_search.append(1)
+                    search_attempted.append(int(do_search))
+                    search_success.append(int(succeeded))
                 else:
                     next_obs.append(f'\nMy previous action is invalid. \
 If I want to search, I should put the query between <search> and </search>. \
@@ -466,14 +518,25 @@ If I want to give the final answer, I should put the answer between <answer> and
                     dones.append(0)
                     valid_action.append(0)
                     is_search.append(0)
+                    search_attempted.append(0)
+                    search_success.append(0)
                     # next_obs.append('')
                     # dones.append(1)
                     # valid_action.append(0)
                     # is_search.append(0)
             
         assert len(search_results) == 0
+        assert len(search_status) == 0
             
-        return next_obs, dones, valid_action, is_search, original_search_results
+        return (
+            next_obs,
+            dones,
+            valid_action,
+            is_search,
+            search_attempted,
+            search_success,
+            original_search_results,
+        )
 
     def postprocess_predictions(self, predictions: List[Any]) -> Tuple[List[int], List[bool]]:
         """
@@ -506,7 +569,7 @@ If I want to give the final answer, I should put the answer between <answer> and
             
         return actions, contents
 
-    def batch_search(self, queries: List[str] = None) -> str:
+    def batch_search(self, queries: List[str] = None) -> Tuple[List[str], List[bool]]:
         """
         Batchified search for queries.
         Args:
@@ -514,19 +577,98 @@ If I want to give the final answer, I should put the answer between <answer> and
         Returns:
             search results which is concatenated into a string
         """
-        results = self._batch_search(queries)['result']
-        
-        return [self._passages2string(result) for result in results]
+        queries = queries or []
+        if not queries:
+            return [], []
+
+        try:
+            results = self._batch_search(queries)
+            passages = [self._passages2string(result) for result in results]
+            return passages, [True] * len(passages)
+        except RetrievalError as exc:
+            if self.config.search_failure_mode == "raise":
+                raise
+
+            print(f"[WARNING] {exc}")
+            fallback = (
+                "Retrieval service is temporarily unavailable. "
+                "Please reason with the available information."
+            )
+            return [fallback] * len(queries), [False] * len(queries)
 
     def _batch_search(self, queries):
-        
         payload = {
             "queries": queries,
             "topk": self.config.topk,
             "return_scores": True
         }
-        
-        return requests.post(self.config.search_url, json=payload).json()
+
+        max_attempts = max(1, int(self.config.search_max_retries))
+        retryable_status = {408, 429, 500, 502, 503, 504}
+        last_error = None
+
+        for attempt in range(max_attempts):
+            try:
+                response = self.search_session.post(
+                    self.config.search_url,
+                    json=payload,
+                    timeout=(
+                        float(self.config.search_connect_timeout),
+                        float(self.config.search_read_timeout),
+                    ),
+                )
+
+                if response.status_code in retryable_status:
+                    raise RetrievalError(
+                        f"retriever returned retryable HTTP status {response.status_code}"
+                    )
+
+                response.raise_for_status()
+                body = response.json()
+                results = body.get('result') if isinstance(body, dict) else None
+
+                self._validate_search_results(results, expected_count=len(queries))
+                return results
+
+            except requests.HTTPError as exc:
+                # Non-transient 4xx errors generally indicate a bad request or
+                # incompatible server API and should not be retried.
+                raise RetrievalError(f"non-retryable retriever HTTP error: {exc}") from exc
+            except (requests.RequestException, ValueError, RetrievalError) as exc:
+                last_error = exc
+                if attempt + 1 >= max_attempts:
+                    break
+
+                delay = (
+                    max(0.0, float(self.config.search_retry_backoff)) * (2 ** attempt)
+                    + random.uniform(0.0, 0.1)
+                )
+                time.sleep(delay)
+
+        raise RetrievalError(
+            f"retrieval failed after {max_attempts} attempt(s): {last_error}"
+        )
+
+    @staticmethod
+    def _validate_search_results(results, expected_count: int) -> None:
+        if not isinstance(results, list):
+            raise RetrievalError("retriever response field 'result' is not a list")
+        if len(results) != expected_count:
+            raise RetrievalError(
+                f"retriever returned {len(results)} result groups for "
+                f"{expected_count} queries"
+            )
+
+        for result_index, result in enumerate(results):
+            if not isinstance(result, list):
+                raise RetrievalError(f"retriever result group {result_index} is not a list")
+            for doc_index, doc_item in enumerate(result):
+                document = doc_item.get('document') if isinstance(doc_item, dict) else None
+                contents = document.get('contents') if isinstance(document, dict) else None
+                if not isinstance(contents, str):
+                    raise RetrievalError(
+                        f"retriever document {result_index}:{doc_index} has no string contents"
+                    )
 
     def _passages2string(self, retrieval_result):
         format_reference = ''

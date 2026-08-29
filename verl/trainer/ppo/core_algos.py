@@ -43,14 +43,18 @@ def agg_loss(loss_mat: torch.Tensor, loss_mask: torch.Tensor, loss_agg_mode: str
     if loss_agg_mode == "token-mean":
         loss = verl_F.masked_mean(loss_mat, loss_mask)
     elif loss_agg_mode == "seq-mean-token-sum":
-        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1)  # token-sum
-        loss = torch.mean(seq_losses)  # seq-mean
+        seq_losses = verl_F.masked_sum(loss_mat, loss_mask, axis=-1)  # token-sum
+        seq_mask = (torch.sum(loss_mask, dim=-1) > 0).to(loss_mat.dtype)
+        loss = verl_F.masked_mean(seq_losses, seq_mask)  # seq-mean
     elif loss_agg_mode == "seq-mean-token-mean":
-        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1) / torch.sum(loss_mask, dim=-1)  # token-mean
-        loss = torch.mean(seq_losses)  # seq-mean
+        seq_token_count = torch.sum(loss_mask, dim=-1)
+        seq_losses = verl_F.masked_sum(loss_mat, loss_mask, axis=-1) / (seq_token_count + 1e-8)
+        seq_mask = (seq_token_count > 0).to(loss_mat.dtype)
+        loss = verl_F.masked_mean(seq_losses, seq_mask)  # exclude fully masked sequences
     elif loss_agg_mode == "seq-mean-token-sum-norm":
-        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1)
-        loss = torch.sum(seq_losses) / loss_mask.shape[-1]  # The divisor
+        seq_losses = verl_F.masked_sum(loss_mat, loss_mask, axis=-1)
+        seq_mask = (torch.sum(loss_mask, dim=-1) > 0).to(loss_mat.dtype)
+        loss = verl_F.masked_mean(seq_losses, seq_mask) / loss_mask.shape[-1]  # The divisor
         # (loss_mask.shape[-1]) should ideally be constant
         # throughout training to well-replicate the DrGRPO paper.
         # TODO: Perhaps add user-defined normalizer argument to
@@ -182,16 +186,17 @@ def compute_grpo_outcome_advantage(token_level_rewards: torch.Tensor,
             id2score[index[i]].append(scores[i])
         for idx in id2score:
             if len(id2score[idx]) == 1:
-                id2mean[idx] = torch.tensor(0.0)
-                id2std[idx] = torch.tensor(1.0)
+                id2mean[idx] = torch.zeros((), device=scores.device, dtype=scores.dtype)
+                id2std[idx] = torch.ones((), device=scores.device, dtype=scores.dtype)
             elif len(id2score[idx]) > 1:
-                id2mean[idx] = torch.mean(torch.tensor(id2score[idx]))
-                id2std[idx] = torch.std(torch.tensor([id2score[idx]]))
+                scores_tensor = torch.stack(id2score[idx])
+                id2mean[idx] = torch.mean(scores_tensor)
+                id2std[idx] = torch.std(scores_tensor)
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
         for i in range(bsz):
             scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
-        scores = scores.unsqueeze(-1).tile([1, response_length]) * eos_mask
+        scores = scores.unsqueeze(-1) * eos_mask
 
     return scores, scores
 
@@ -201,7 +206,9 @@ def compute_policy_loss_gspo(
     advantages: torch.Tensor,
     eos_mask: torch.Tensor,
     cliprange: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    cliprange_low: float = None,
+    cliprange_high: float = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Compute the clipped policy objective and related metrics for GSPO.
 
@@ -216,43 +223,59 @@ def compute_policy_loss_gspo(
             Advantage estimates for each action, shape (batch_size, response_length).
         eos_mask (torch.Tensor):
             Mask indicating which tokens to include in the loss, shape (batch_size, response_length).
-        loss_agg_mode (str, optional):
-            Aggregation mode for `agg_loss`. For GSPO, it is recommended to use "seq-mean-token-mean".
+        cliprange (float):
+            Fallback symmetric clipping range.
+        cliprange_low (float, optional):
+            Lower clipping range. Falls back to ``cliprange`` when unset.
+        cliprange_high (float, optional):
+            Upper clipping range. Falls back to ``cliprange`` when unset.
     """
-    clip_ratio_low = 0.2
-    clip_ratio_high = 0.28
+    if cliprange_low is None:
+        cliprange_low = cliprange
+    if cliprange_high is None:
+        cliprange_high = cliprange
 
-    # 增加数值稳定性：限制 log_prob 和 old_log_prob 的差值
-    negative_approx_kl = log_prob - old_log_prob
-    negative_approx_kl = torch.clamp(negative_approx_kl, min=-5.0, max=5.0)  # 限制差值范围，防止数值不稳定
+    # Keep the raw token log-ratio when computing the sequence ratio. Clamping
+    # each token before averaging changes the GSPO objective.
+    valid_mask = eos_mask.bool()
+    negative_approx_kl = torch.where(
+        valid_mask,
+        log_prob - old_log_prob,
+        torch.zeros_like(log_prob),
+    )
 
     # compute sequence-level importance ratio:
     # si(θ) = (π_θ(yi|x)/π_θold(yi|x))^(1/|yi|) =
     # exp [(1/|y_i|) * Σ_t log(π_θ(y_i,t|x,y_i,<t)/π_θold(y_i,t|x,y_i,<t))]
     seq_lengths = torch.sum(eos_mask, dim=-1).clamp(min=1)
-    negative_approx_kl_seq = torch.sum(negative_approx_kl * eos_mask, dim=-1) / seq_lengths
+    negative_approx_kl_seq = torch.sum(negative_approx_kl, dim=-1) / seq_lengths
 
     # Combined ratio at token level:
     # s_i,t(θ) = sg[s_i(θ)] · π_θ(y_i,t|x, y_i,<t) / sg[π_θ(y_i,t|x, y_i,<t)]
     # In log space: log(s_i,t(θ)) = sg[log(s_i(θ))] + log_prob - sg[log_prob]
-    log_seq_importance_ratio = log_prob - log_prob.detach() + negative_approx_kl_seq.detach().unsqueeze(-1)
-    
-    # 改进数值稳定性：同时限制上下限，防止 -inf 和 inf
-    log_seq_importance_ratio = torch.clamp(log_seq_importance_ratio, min=-5.0, max=5.0)  # 增加下限限制
+    log_seq_importance_ratio = torch.where(
+        valid_mask,
+        log_prob - log_prob.detach() + negative_approx_kl_seq.detach().unsqueeze(-1),
+        torch.zeros_like(log_prob),
+    )
+
+    # Match the official verl GSPO implementation: cap only the upper side to
+    # prevent exp overflow. A lower clamp would zero gradients for sufficiently
+    # small sequence ratios.
+    log_seq_importance_ratio = torch.clamp(log_seq_importance_ratio, max=10.0)
 
     # finaly exp() to remove log
     seq_importance_ratio = torch.exp(log_seq_importance_ratio)
 
-    pg_losses1 = -advantages * seq_importance_ratio
-    pg_losses2 = -advantages * torch.clamp(seq_importance_ratio, 1 - clip_ratio_low, 1 + clip_ratio_high)
+    safe_advantages = torch.where(valid_mask, advantages, torch.zeros_like(advantages))
+    pg_losses1 = -safe_advantages * seq_importance_ratio
+    pg_losses2 = -safe_advantages * torch.clamp(seq_importance_ratio, 1 - cliprange_low, 1 + cliprange_high)
     pg_losses = torch.maximum(pg_losses1, pg_losses2)
 
     # for GSPO, we need to aggregate the loss at the sequence level (seq-mean-token-mean)
     pg_loss = agg_loss(loss_mat=pg_losses, loss_mask=eos_mask, loss_agg_mode="seq-mean-token-mean")
 
-    # For compatibility, return zero for pg_clipfrac_lower (not used in standard GSPO)
     pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), eos_mask)
-    # pg_clipfrac_lower = torch.tensor(0.0, device=pg_loss.device)
 
     ppo_kl = verl_F.masked_mean(-negative_approx_kl, eos_mask)
 
@@ -263,7 +286,15 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
     return token_level_scores - kl * kl_ratio
 
 
-def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange):
+def compute_policy_loss(
+    old_log_prob,
+    log_prob,
+    advantages,
+    eos_mask,
+    cliprange,
+    cliprange_low=None,
+    cliprange_high=None,
+):
     """Adapted from https://github.com/huggingface/trl/blob/main/trl/trainer/ppo_trainer.py#L1122
 
     Args:
@@ -277,6 +308,10 @@ def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange)
             shape: (bs, response_length)
         cliprange: (float)
             The clip range used in PPO. See https://arxiv.org/abs/1707.06347
+        cliprange_low: (float, optional)
+            Lower clipping range. Falls back to ``cliprange`` when unset.
+        cliprange_high: (float, optional)
+            Upper clipping range. Falls back to ``cliprange`` when unset.
 
     Returns:
         pg_loss: `a scalar torch.Tensor`
@@ -291,8 +326,17 @@ def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange)
     ratio = torch.exp(negative_approx_kl)
     ppo_kl = verl_F.masked_mean(-negative_approx_kl, eos_mask)
 
+    if cliprange_low is None:
+        cliprange_low = cliprange
+    if cliprange_high is None:
+        cliprange_high = cliprange
+
     pg_losses = -advantages * ratio
-    pg_losses2 = -advantages * torch.clamp(ratio, 1.0 - cliprange, 1.0 + cliprange)
+    pg_losses2 = -advantages * torch.clamp(
+        ratio,
+        1.0 - cliprange_low,
+        1.0 + cliprange_high,
+    )
 
     pg_loss = verl_F.masked_mean(torch.max(pg_losses, pg_losses2), eos_mask)
     pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses).float(), eos_mask)

@@ -184,7 +184,6 @@ def main_task(config):
     role_worker_mapping = {
         Role.ActorRollout: ray.remote(ActorRolloutRefWorker),
         Role.Critic: ray.remote(CriticWorker),
-        Role.RefPolicy: ray.remote(ActorRolloutRefWorker),
     }
     # 映射为rayactor类
 
@@ -195,8 +194,14 @@ def main_task(config):
     mapping = {
         Role.ActorRollout: global_pool_id,
         Role.Critic: global_pool_id,
-        Role.RefPolicy: global_pool_id,
     }
+
+    actor_uses_kl = config.actor_rollout_ref.actor.get('use_kl_loss', False)
+    reward_kl_setting = config.algorithm.get('use_kl_in_reward', None)
+    uses_reward_kl = not actor_uses_kl if reward_kl_setting is None else bool(reward_kl_setting)
+    if actor_uses_kl or uses_reward_kl:
+        role_worker_mapping[Role.RefPolicy] = ray.remote(ActorRolloutRefWorker)
+        mapping[Role.RefPolicy] = global_pool_id
 
     # we should adopt a multi-source reward function here
     # - for rule-based rm, we directly call a reward score

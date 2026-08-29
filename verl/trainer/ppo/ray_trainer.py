@@ -275,6 +275,16 @@ def compute_data_metrics(batch, use_critic=True):
         metrics['env/ratio_of_valid_action'] = float((np.array(batch.meta_info['valid_action_stats'], dtype=np.int16) / np.array(batch.meta_info['turns_stats'], dtype=np.int16)).mean())
     if 'valid_search_stats' in batch.meta_info:
         metrics['env/number_of_valid_search'] = float(np.array(batch.meta_info['valid_search_stats'], dtype=np.int16).mean())
+    if 'search_success_stats' in batch.meta_info and 'search_attempt_stats' in batch.meta_info:
+        search_attempts = np.array(batch.meta_info['search_attempt_stats'], dtype=np.int64)
+        search_successes = np.array(batch.meta_info['search_success_stats'], dtype=np.int64)
+        total_attempts = int(search_attempts.sum())
+        total_successes = int(search_successes.sum())
+        metrics['env/search_attempt_count'] = total_attempts
+        metrics['env/search_failure_count'] = total_attempts - total_successes
+        metrics['env/search_success_rate'] = (
+            float(total_successes / total_attempts) if total_attempts > 0 else 0.0
+        )
 
 
     return metrics
@@ -333,7 +343,23 @@ class RayPPOTrainer(object):
         self.config = config
         self.reward_fn = reward_fn
         self.val_reward_fn = val_reward_fn
-        self.use_gspo = getattr(config.algorithm, "use_gspo", False)
+
+        policy_loss_config = config.actor_rollout_ref.actor.get('policy_loss', {}) or {}
+        policy_loss_mode = policy_loss_config.get('loss_mode', 'vanilla')
+        legacy_use_gspo = getattr(config.algorithm, 'use_gspo', False)
+        if legacy_use_gspo and policy_loss_mode == 'vanilla':
+            # Backward compatibility for existing Search-R1 launch scripts.
+            policy_loss_mode = 'gspo'
+        if policy_loss_mode not in ('vanilla', 'gspo'):
+            raise ValueError(f'Unsupported policy loss mode: {policy_loss_mode}')
+        self.use_gspo = policy_loss_mode == 'gspo'
+
+        configured_reward_kl = config.algorithm.get('use_kl_in_reward', None)
+        if configured_reward_kl is None:
+            # Preserve the old inverse coupling for legacy configurations.
+            self.use_kl_in_reward = not config.actor_rollout_ref.actor.get('use_kl_loss', False)
+        else:
+            self.use_kl_in_reward = bool(configured_reward_kl)
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, 'Currently, only support hybrid engine'
@@ -502,6 +528,11 @@ class RayPPOTrainer(object):
             no_think_rl=self.config.algorithm.no_think_rl,
             search_url = self.config.retriever.url,
             topk = self.config.retriever.topk,
+            search_connect_timeout=self.config.retriever.get('connect_timeout', 3.0),
+            search_read_timeout=self.config.retriever.get('read_timeout', 20.0),
+            search_max_retries=self.config.retriever.get('max_retries', 3),
+            search_retry_backoff=self.config.retriever.get('retry_backoff', 0.5),
+            search_failure_mode=self.config.retriever.get('failure_mode', 'observation'),
         )
 
         # Agent config preparation
@@ -676,6 +707,11 @@ class RayPPOTrainer(object):
                                         f'global_step_{self.global_steps}')
         actor_remote_path = None if self.config.trainer.default_hdfs_dir is None else os.path.join(
             self.config.trainer.default_hdfs_dir, 'actor')
+        if hasattr(self.reward_fn, 'state_dict'):
+            os.makedirs(actor_local_path, exist_ok=True)
+            curriculum_state_path = os.path.join(actor_local_path, 'reward_manager_state.json')
+            with open(curriculum_state_path, 'w', encoding='utf-8') as state_file:
+                json.dump(self.reward_fn.state_dict(), state_file, indent=2)
         self.actor_rollout_wg.save_checkpoint(actor_local_path, actor_remote_path)
 
         if self.use_critic:
@@ -735,6 +771,11 @@ class RayPPOTrainer(object):
             no_think_rl=self.config.algorithm.no_think_rl,
             search_url = self.config.retriever.url,
             topk = self.config.retriever.topk,
+            search_connect_timeout=self.config.retriever.get('connect_timeout', 3.0),
+            search_read_timeout=self.config.retriever.get('read_timeout', 20.0),
+            search_max_retries=self.config.retriever.get('max_retries', 3),
+            search_retry_backoff=self.config.retriever.get('retry_backoff', 0.5),
+            search_failure_mode=self.config.retriever.get('failure_mode', 'observation'),
         )
 
         generation_manager = LLMGenerationManager(
@@ -763,6 +804,22 @@ class RayPPOTrainer(object):
                 # 获取一个batch的训练数据 (bsz, prompt_length)
                 # 并进行repeat（grpo需要repeat）
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
+
+                # Assign a prompt-level UID before repeating responses. Dataset
+                # indices restart from zero for every source, so using the bare
+                # index can merge unrelated NQ and HotpotQA response groups.
+                if 'data_source' in batch.non_tensor_batch and 'index' in batch.non_tensor_batch:
+                    batch.non_tensor_batch['uid'] = np.array([
+                        f'{data_source}:{index}'
+                        for data_source, index in zip(
+                            batch.non_tensor_batch['data_source'],
+                            batch.non_tensor_batch['index'],
+                        )
+                    ], dtype=object)
+                else:
+                    batch.non_tensor_batch['uid'] = np.array([
+                        str(uuid.uuid4()) for _ in range(len(batch.batch))
+                    ], dtype=object)
                 batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n_agent, interleave=True)
 
                 # pop those keys for generation
@@ -775,8 +832,6 @@ class RayPPOTrainer(object):
                     if not self.config.do_search:
                         gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch)
 
-                        batch.non_tensor_batch['uid'] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))],
-                                                                dtype=object)
                         # repeat to align with repeated responses in rollout
                         batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
                         batch = batch.union(gen_batch_output)
@@ -800,18 +855,26 @@ class RayPPOTrainer(object):
                         for key in final_gen_batch_output.batch.keys():
                             final_gen_batch_output.batch[key] = final_gen_batch_output.batch[key].long()
 
-                        # run_llm_loop 已经计算了 old_log_probs，这里是不是重复计算了
+                        # Per-turn generation explicitly skips log-prob recomputation.
+                        # Recompute once here using the complete flattened trajectory.
                         with torch.no_grad():
                             output = self.actor_rollout_wg.compute_log_prob(final_gen_batch_output)
                             final_gen_batch_output = final_gen_batch_output.union(output)
 
-                        # batch.non_tensor_batch['uid'] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))],
-                        #                                         dtype=object)
-                        batch.non_tensor_batch['uid'] = batch.non_tensor_batch['index'].copy()
-                                            
                         # repeat to align with repeated responses in rollout
                         batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
                         batch = batch.union(final_gen_batch_output)
+
+                    expected_group_size = (
+                        self.config.actor_rollout_ref.rollout.n_agent
+                        * self.config.actor_rollout_ref.rollout.n
+                    )
+                    _, group_sizes = np.unique(batch.non_tensor_batch['uid'], return_counts=True)
+                    if not np.all(group_sizes == expected_group_size):
+                        raise ValueError(
+                            'Invalid GRPO response groups: every prompt UID must have '
+                            f'{expected_group_size} responses, got group sizes {group_sizes.tolist()}'
+                        )
 
                     ####################
                     ####################
@@ -857,10 +920,13 @@ class RayPPOTrainer(object):
                         # 模型 answer 和 ground truth 一致，reward = 1, 否则 0
                         reward_tensor = self.reward_fn(batch)
                         batch.batch['token_level_scores'] = reward_tensor
+                        if hasattr(self.reward_fn, 'get_metrics'):
+                            metrics.update(self.reward_fn.get_metrics())
 
-                        # compute rewards. apply_kl_penalty if available、kl惩罚项
-                        # GRPO 的 use_kl_loss 为 True; PPO 为 False，使用带 KL 的 reward
-                        if not self.config.actor_rollout_ref.actor.use_kl_loss:
+                        # Reward KL and actor KL are independent controls. New
+                        # experiments should set algorithm.use_kl_in_reward
+                        # explicitly; legacy configs retain their old behavior.
+                        if self.use_kl_in_reward:
                             batch, kl_metrics = apply_kl_penalty(batch,
                                                                  kl_ctrl=self.kl_ctrl,
                                                                  kl_penalty=self.config.algorithm.kl_penalty)
@@ -935,9 +1001,15 @@ class RayPPOTrainer(object):
         loss_mask = batch.batch['info_mask'][:, -response_length:]
         batch.batch['loss_mask'] = loss_mask
 
+        valid_tokens_per_sequence = loss_mask.sum(dim=-1)
+        response_token_count = response_mask.sum().clamp_min(1)
+
         metrics.update({
             'state_tokens/total': loss_mask.sum().item(),
-            'state_tokens/coverage': (loss_mask.sum() / response_mask.sum()).item(),
+            'state_tokens/coverage': (loss_mask.sum() / response_token_count).item(),
+            'state_tokens/zero_mask_sequences': (valid_tokens_per_sequence == 0).sum().item(),
+            'state_tokens/min_per_sequence': valid_tokens_per_sequence.min().item(),
+            'state_tokens/max_per_sequence': valid_tokens_per_sequence.max().item(),
         })
         
         return batch, metrics

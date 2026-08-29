@@ -1,4 +1,4 @@
-export CUDA_VISIBLE_DEVICES=0,1,2,3
+export CUDA_VISIBLE_DEVICES=0,2
 file_path=/home/eeg2img/eeg2img/Search-R1-main/NQ_dataset
 index_file=$file_path/e5_Flat.index
 corpus_file=$file_path/wiki-18.jsonl

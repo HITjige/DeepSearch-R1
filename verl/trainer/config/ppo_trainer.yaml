@@ -32,6 +32,12 @@ actor_rollout_ref:
     grad_clip: 1.0
     state_masking: False
     clip_ratio: 0.2
+    # Separate clipping ranges. null falls back to clip_ratio.
+    clip_ratio_low: null
+    clip_ratio_high: null
+    policy_loss:
+      loss_mode: vanilla  # vanilla / gspo
+    loss_agg_mode: token-mean
     entropy_coeff: 0.001
     use_kl_loss: False # True for GRPO
     kl_loss_coef: 0.001 # for grpo
@@ -141,19 +147,35 @@ reward_model:
   ulysses_sequence_parallel_size: 1 # sp size
   use_dynamic_bsz: ${critic.use_dynamic_bsz}
   forward_max_token_len_per_gpu: ${critic.forward_max_token_len_per_gpu}
-  structure_format_score: 0
-  final_format_score: 0
-  retrieval_score: 0
+  # R = task + alpha * (1 - task) * auxiliary
+  adaptive_curriculum:
+    enable: true
+    alpha_max: 0.2
+    ema_beta: 0.9
+  redundancy_penalty:
+    enable: true
+    duplicate_query: 0.02
+    no_novel_document: 0.01
+    max_penalty: 0.05
+  print_prob_inverse: 32
 
 retriever:
   url: "http://127.0.0.1:8000/retrieve"
   topk: 3
+  connect_timeout: 3.0
+  read_timeout: 20.0
+  max_retries: 3
+  retry_backoff: 0.5
+  failure_mode: observation  # observation / raise
 
 algorithm:
   gamma: 1.0
   lam: 1.0
   adv_estimator: gae
   no_think_rl: False
+  # null preserves the legacy behavior (reward KL is used when actor KL is
+  # disabled). Set this explicitly for new experiments.
+  use_kl_in_reward: null
   kl_penalty: kl  # how to estimate kl divergence
   kl_ctrl:
     type: fixed

@@ -44,6 +44,26 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv('VERL_PPO_LOGGING_LEVEL', 'WARN'))
 
 
+def _ensure_global_token_num(data: DataProto, caller: str) -> None:
+    """Populate the MFU-only token-count metadata when a caller omitted it."""
+    if 'global_token_num' in data.meta_info:
+        return
+    if 'attention_mask' not in data.batch:
+        raise ValueError(
+            f'{caller} requires either meta_info["global_token_num"] '
+            'or batch["attention_mask"]'
+        )
+    data.meta_info['global_token_num'] = torch.sum(
+        data.batch['attention_mask'], dim=-1
+    ).tolist()
+
+
+def _prepare_actor_update_metadata(data: DataProto, temperature: float) -> None:
+    """Supply metadata owned by the actor worker's update interface."""
+    data.meta_info['temperature'] = temperature
+    _ensure_global_token_num(data, caller='update_actor')
+
+
 class ActorRolloutRefWorker(Worker):
     """
     This worker can be instantiated as a standalone actor or a standalone rollout or a standalone reference policy
@@ -356,6 +376,13 @@ class ActorRolloutRefWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def update_actor(self, data: DataProto):
+        # update_policy() needs the sampling temperature to turn the model
+        # log-probabilities back into the same distribution used by rollout.
+        # Do not rely on generate_sequences() metadata surviving trajectory
+        # flattening/union: update_actor is a public worker entry point and must
+        # provide its own runtime metadata.
+        _prepare_actor_update_metadata(data, self.config.rollout.temperature)
+
         data = data.to('cuda')
 
         assert self._is_actor
@@ -383,7 +410,9 @@ class ActorRolloutRefWorker(Worker):
             # 计算 MFU (Model FLOPs Utilization，模型浮点运算利用率)
             metrics['mfu/actor'] = estimated_flops * self.config.actor.ppo_epochs / promised_flops / self.world_size
 
-            self.actor_lr_scheduler.step()
+            optimizer_steps = sum(metrics.get('actor/optimizer_steps', []))
+            if optimizer_steps > 0:
+                self.actor_lr_scheduler.step()
             lr = self.actor_lr_scheduler.get_last_lr()[0]
             metrics['actor/lr'] = lr
 
@@ -416,7 +445,17 @@ class ActorRolloutRefWorker(Worker):
                                      load_grad=self._is_offload_grad)
 
         data.batch = data.batch.cuda()
-        meta_info = {'eos_token_id': self.tokenizer.eos_token_id, 'pad_token_id': self.tokenizer.pad_token_id}
+        # This public entry point may receive a flattened agent trajectory that
+        # did not come from generate_sequences(). Supply the same actor
+        # log-prob runtime metadata as the generation-time recompute path.
+        meta_info = {
+            'eos_token_id': self.tokenizer.eos_token_id,
+            'pad_token_id': self.tokenizer.pad_token_id,
+            'micro_batch_size': self.config.rollout.log_prob_micro_batch_size,
+            'max_token_len': self.config.rollout.log_prob_max_token_len_per_gpu,
+            'use_dynamic_bsz': self.config.rollout.log_prob_use_dynamic_bsz,
+            'temperature': self.config.rollout.temperature,
+        }
         data.meta_info.update(meta_info)
 
         with self.ulysses_sharding_manager:
@@ -735,6 +774,10 @@ class CriticWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def update_critic(self, data: DataProto):
+        # RayPPOTrainer sets this before dispatch. Derive it locally as a safe
+        # fallback because it is used only for MFU accounting, not optimization.
+        _ensure_global_token_num(data, caller='update_critic')
+
         data = data.to('cuda')
         if self._is_offload_param:
             load_fsdp_param_and_grad(module=self.critic_module,

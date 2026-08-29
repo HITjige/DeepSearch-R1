@@ -19,13 +19,15 @@ from verl import DataProto
 import torch
 from verl.utils.reward_score import qa_em, qa_em_format
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+import json
+import os
 import re
 import numpy as np
 from typing import List
 
 def _select_rm_score_fn(data_source):
     if data_source in ['nq', 'triviaqa', 'popqa', 'web_questions', 'hotpotqa', '2wikimultihopqa', 'musique', 'bamboogle', 'strategyqa']:
-        return qa_em_format.compute_score_em_format_retrieval
+        return qa_em_format.compute_adaptive_reward_components
     else:
         raise NotImplementedError
     
@@ -138,142 +140,193 @@ def compute_sliding_window_f1(search_results: List[str], ground_truth: str, wind
     return max_f1
 
 
+class AdaptiveCurriculumController:
+    """A dataset-agnostic EMA controller for a single auxiliary weight."""
+
+    def __init__(self, enabled=True, alpha_max=0.2, ema_beta=0.9):
+        if not 0.0 <= float(alpha_max) <= 1.0:
+            raise ValueError(f'alpha_max must be in [0, 1], got {alpha_max}')
+        if not 0.0 <= float(ema_beta) < 1.0:
+            raise ValueError(f'ema_beta must be in [0, 1), got {ema_beta}')
+
+        self.enabled = bool(enabled)
+        self.alpha_max = float(alpha_max)
+        self.ema_beta = float(ema_beta)
+        self.task_ema = None
+        self.aux_ema = None
+
+    @property
+    def alpha(self):
+        if not self.enabled:
+            return 0.0
+        if self.task_ema is None or self.aux_ema is None:
+            return self.alpha_max
+        return self.alpha_max * (1.0 - self.task_ema) * (1.0 - self.aux_ema)
+
+    def observe(self, task_mean, aux_mean):
+        task_mean = float(np.clip(task_mean, 0.0, 1.0))
+        aux_mean = float(np.clip(aux_mean, 0.0, 1.0))
+        if self.task_ema is None:
+            self.task_ema = task_mean
+            self.aux_ema = aux_mean
+            return
+
+        keep = self.ema_beta
+        update = 1.0 - keep
+        self.task_ema = keep * self.task_ema + update * task_mean
+        self.aux_ema = keep * self.aux_ema + update * aux_mean
+
+    def state_dict(self):
+        return {
+            'enabled': self.enabled,
+            'alpha_max': self.alpha_max,
+            'ema_beta': self.ema_beta,
+            'task_ema': self.task_ema,
+            'aux_ema': self.aux_ema,
+        }
+
+    def load_state_dict(self, state):
+        self.task_ema = state.get('task_ema')
+        self.aux_ema = state.get('aux_ema')
+
+
 class RewardManager():
     """The reward manager.
     """
 
-    def __init__(self, tokenizer, num_examine, structure_format_score=0., final_format_score=0., retrieval_score=0., format_score=0., format_penalty=0., retrieval_f1_weight=0, disable_retrieval_after=100, compute_f1=False) -> None:
+    def __init__(self, tokenizer, num_examine, adaptive_curriculum=True,
+                 alpha_max=0.2, ema_beta=0.9, compute_f1=False,
+                 print_prob_inverse=32, redundancy_penalty=True,
+                 duplicate_query_penalty=0.02,
+                 no_novel_document_penalty=0.01,
+                 max_redundancy_penalty=0.05) -> None:
         self.tokenizer = tokenizer
         self.num_examine = num_examine  # the number of batches of decoded responses to print to the console
-        self.format_score = format_score
-        self.structure_format_score = structure_format_score
-        self.final_format_score = final_format_score
-        self.format_penalty = format_penalty
-        self.retrieval_score = retrieval_score
-        self.retrieval_f1_weight = retrieval_f1_weight  # Weight for retrieval F1 score
-        self.current_step = 0
-        self.disable_retrieval_after = disable_retrieval_after
         self.compute_f1 = compute_f1
-        # Setup logger for F1 score recording (following ray_trainer pattern)
-        # from pytorch_lightning.loggers import TensorBoardLogger
-        # self.logger = TensorBoardLogger("tb_logs", name="f1_rewards")
-        # self.f1_metrics = {}  # Store F1 metrics for logging
+        self.print_prob_inverse = int(print_prob_inverse)
+        self.redundancy_penalty_enabled = bool(redundancy_penalty)
+        self.duplicate_query_penalty = float(duplicate_query_penalty)
+        self.no_novel_document_penalty = float(no_novel_document_penalty)
+        self.max_redundancy_penalty = float(max_redundancy_penalty)
+        penalty_values = {
+            'duplicate_query_penalty': self.duplicate_query_penalty,
+            'no_novel_document_penalty': self.no_novel_document_penalty,
+            'max_redundancy_penalty': self.max_redundancy_penalty,
+        }
+        for name, value in penalty_values.items():
+            if value < 0.0:
+                raise ValueError(f'{name} must be non-negative, got {value}')
+        self.curriculum = AdaptiveCurriculumController(
+            enabled=adaptive_curriculum,
+            alpha_max=alpha_max,
+            ema_beta=ema_beta,
+        )
+        self._last_metrics = {}
 
-    def set_step(self, step: int):
-        self.current_step = int(step)
+    def get_metrics(self):
+        return dict(self._last_metrics)
+
+    def state_dict(self):
+        return {'curriculum': self.curriculum.state_dict()}
+
+    def load_state_dict(self, state):
+        if state and 'curriculum' in state:
+            self.curriculum.load_state_dict(state['curriculum'])
 
     def __call__(self, data: DataProto):
-        """We will expand this function gradually based on the available datasets"""
-
-        # If there is rm score, we directly return rm score. Otherwise, we compute via rm_score_fn
+        """Score a batch and update the curriculum once after all samples."""
         if 'rm_scores' in data.batch.keys():
+            self._last_metrics = {}
             return data.batch['rm_scores']
 
         reward_tensor = torch.zeros_like(data.batch['responses'], dtype=torch.float32)
-
-        # all_scores = []
-
         already_print_data_sources = {}
+        task_scores = []
+        aux_scores = []
+        duplicate_query_counts = []
+        no_novel_document_counts = []
+        redundancy_penalties = []
+        unique_query_ratios = []
+        unique_document_ratios = []
+        alpha_used = self.curriculum.alpha
 
         for i in range(len(data)):
             data_item = data[i]  # DataProtoItem
-
             prompt_ids = data_item.batch['prompts']
-
             prompt_length = prompt_ids.shape[-1]
-
-            valid_prompt_length = data_item.batch['attention_mask'][:prompt_length].sum()
+            valid_prompt_length = int(data_item.batch['attention_mask'][:prompt_length].sum().item())
             valid_prompt_ids = prompt_ids[-valid_prompt_length:]
 
             response_ids = data_item.batch['responses']
-            valid_response_length = data_item.batch['attention_mask'][prompt_length:].sum()
+            valid_response_length = int(data_item.batch['attention_mask'][prompt_length:].sum().item())
             valid_response_ids = response_ids[:valid_response_length]
 
-            # decode
             sequences = torch.cat((valid_prompt_ids, valid_response_ids))
             sequences_str = self.tokenizer.decode(sequences)
-
             ground_truth = data_item.non_tensor_batch['reward_model']['ground_truth']
-
-            # select rm_score
             data_source = data_item.non_tensor_batch['data_source']
             compute_score_fn = _select_rm_score_fn(data_source)
 
-            # Gate retrieval F1 weight after a certain step
-            # eff_retrieval_f1_weight = self.retrieval_f1_weight
-            # format_penalty = 0.0
-            format_penalty = self.format_penalty
-            if self.disable_retrieval_after is not None and self.current_step >= int(self.disable_retrieval_after):
-                # eff_retrieval_f1_weight = 0.0
-                self.structure_format_score = 0.0
-                self.retrieval_score = 0.0
-                format_penalty = self.format_penalty
+            components = compute_score_fn(
+                solution_str=sequences_str,
+                ground_truth=ground_truth,
+                compute_f1=self.compute_f1,
+                print_prob_inverse=self.print_prob_inverse,
+            )
+            task_score = float(components['task'])
+            aux_score = float(components['aux'])
+            base_score = task_score + alpha_used * (1.0 - task_score) * aux_score
 
-            score = compute_score_fn(solution_str=sequences_str, ground_truth=ground_truth,
-                                     structure_format_score=self.structure_format_score,
-                                     retrieval_score=self.retrieval_score,
-                                     format_penalty=format_penalty,
-                                     compute_f1=self.compute_f1)
-            
-            # # Add retrieval F1 score if search results are available
-            # retrieval_f1_score = 0.0
-            # f1_reward = 0.0
-            # if eff_retrieval_f1_weight > 0 and 'all_search_results' in data_item.meta_info:
-            #     search_results = data_item.meta_info['all_search_results']
-            #     # print(f"[DEBUG] Sample {i}: search_results type: {type(search_results)}, length: {len(search_results) if search_results else 0}")
-            #     if search_results and len(search_results) > 0:
-            #         # print(f"[DEBUG] Sample {i}: search_results[0] type: {type(search_results[0])}, content preview: {str(search_results[0])[:100]}...")
-            #         # Use ground truth length as window size for better adaptation
-            #         retrieval_f1_score = compute_sliding_window_f1(search_results, ground_truth, window_size=None)
-            #         f1_reward = eff_retrieval_f1_weight * retrieval_f1_score
-            #         # Combine original score with retrieval F1 score
-            #         original_score = score
-            #         score = score + f1_reward
-                    
-            #         # Print F1 score information
-            #         # print(f"[F1 REWARD] Sample {i}: Original={original_score:.4f}, F1={retrieval_f1_score:.4f}, F1_Reward={f1_reward:.4f}, Final={score:.4f}")
-                    
-            #         # Store metrics for logging
-            #         self.f1_metrics[f'f1_score_sample_{i}'] = retrieval_f1_score
-            #         self.f1_metrics[f'f1_reward_sample_{i}'] = f1_reward
-            #         self.f1_metrics[f'original_score_sample_{i}'] = original_score
-            #         self.f1_metrics[f'final_score_sample_{i}'] = score
-            #     else:
-            #         print(f"[F1 REWARD] Sample {i}: No search results, Original={score:.4f}")
-            # elif eff_retrieval_f1_weight > 0:
-            #     print(f"[F1 REWARD] Sample {i}: No meta_info, Original={score:.4f}")
+            redundancy = qa_em_format.compute_search_redundancy(sequences_str)
+            if self.redundancy_penalty_enabled:
+                redundancy_penalty = min(
+                    self.max_redundancy_penalty,
+                    self.duplicate_query_penalty * redundancy['duplicate_query_count']
+                    + self.no_novel_document_penalty * redundancy['no_novel_document_count'],
+                )
+            else:
+                redundancy_penalty = 0.0
+            score = max(-self.max_redundancy_penalty, base_score - redundancy_penalty)
 
-            reward_tensor[i, valid_response_length - 1] = score
-            # all_scores.append(score)
+            terminal_index = max(valid_response_length - 1, 0)
+            reward_tensor[i, terminal_index] = score
+            task_scores.append(task_score)
+            aux_scores.append(aux_score)
+            duplicate_query_counts.append(redundancy['duplicate_query_count'])
+            no_novel_document_counts.append(redundancy['no_novel_document_count'])
+            redundancy_penalties.append(redundancy_penalty)
+            if redundancy['successful_round_count'] > 0:
+                unique_query_ratios.append(redundancy['unique_query_ratio'])
+                unique_document_ratios.append(redundancy['unique_document_ratio'])
 
             if data_source not in already_print_data_sources:
                 already_print_data_sources[data_source] = 0
-
             if already_print_data_sources[data_source] < self.num_examine:
                 already_print_data_sources[data_source] += 1
                 print(sequences_str)
 
-        # # Log F1 metrics to TensorBoard (following ray_trainer pattern)
-        # if self.f1_metrics:
-        #     # Calculate average metrics
-        #     f1_scores = [v for k, v in self.f1_metrics.items() if k.startswith('f1_score_sample_')]
-        #     f1_rewards = [v for k, v in self.f1_metrics.items() if k.startswith('f1_reward_sample_')]
-            
-        #     if f1_scores:
-        #         avg_f1_score = sum(f1_scores) / len(f1_scores)
-        #         avg_f1_reward = sum(f1_rewards) / len(f1_rewards)
-                
-        #         # Add average metrics
-        #         self.f1_metrics['avg_f1_score'] = avg_f1_score
-        #         self.f1_metrics['avg_f1_reward'] = avg_f1_reward
-                
-        #         # Log to TensorBoard
-        #         # self.logger.log_metrics(self.f1_metrics, step=0)  # step will be updated by ray_trainer
-                
-        #         print(f"[F1 SUMMARY] Avg F1 Score: {avg_f1_score:.4f}, Avg F1 Reward: {avg_f1_reward:.4f}")
-            
-        #     # Clear metrics for next batch
-        #     self.f1_metrics.clear()
+        if task_scores:
+            task_mean = float(np.mean(task_scores))
+            aux_mean = float(np.mean(aux_scores))
+            self.curriculum.observe(task_mean, aux_mean)
+            self._last_metrics = {
+                'curriculum/alpha': alpha_used,
+                'curriculum/task_ema': self.curriculum.task_ema,
+                'curriculum/aux_ema': self.curriculum.aux_ema,
+                'reward/task_mean': task_mean,
+                'reward/aux_mean': aux_mean,
+                'reward/duplicate_query_count': float(np.mean(duplicate_query_counts)),
+                'reward/no_novel_document_count': float(np.mean(no_novel_document_counts)),
+                'reward/redundancy_penalty_mean': float(np.mean(redundancy_penalties)),
+                'env/unique_query_ratio': (
+                    float(np.mean(unique_query_ratios)) if unique_query_ratios else 0.0
+                ),
+                'env/unique_document_ratio': (
+                    float(np.mean(unique_document_ratios)) if unique_document_ratios else 0.0
+                ),
+            }
+        else:
+            self._last_metrics = {}
 
         return reward_tensor
 
@@ -334,7 +387,6 @@ def main_task(config):
     role_worker_mapping = {
         Role.ActorRollout: ray.remote(ActorRolloutRefWorker),
         Role.Critic: ray.remote(CriticWorker),
-        Role.RefPolicy: ray.remote(ActorRolloutRefWorker),
     }
 
     global_pool_id = 'global_pool'
@@ -344,8 +396,14 @@ def main_task(config):
     mapping = {
         Role.ActorRollout: global_pool_id,
         Role.Critic: global_pool_id,
-        Role.RefPolicy: global_pool_id,
     }
+
+    actor_uses_kl = config.actor_rollout_ref.actor.get('use_kl_loss', False)
+    reward_kl_setting = config.algorithm.get('use_kl_in_reward', None)
+    uses_reward_kl = not actor_uses_kl if reward_kl_setting is None else bool(reward_kl_setting)
+    if actor_uses_kl or uses_reward_kl:
+        role_worker_mapping[Role.RefPolicy] = ray.remote(ActorRolloutRefWorker)
+        mapping[Role.RefPolicy] = global_pool_id
 
     # we should adopt a multi-source reward function here
     # - for rule-based rm, we directly call a reward score
@@ -363,15 +421,36 @@ def main_task(config):
         role_worker_mapping[Role.RewardModel] = ray.remote(RewardModelWorker)
         mapping[Role.RewardModel] = global_pool_id
 
-    reward_fn = RewardManager(tokenizer=tokenizer, num_examine=0, 
-                              structure_format_score=config.reward_model.structure_format_score, 
-                              retrieval_score=config.reward_model.retrieval_score,
-                              format_penalty=config.reward_model.format_penalty,
-                              disable_retrieval_after=getattr(config.reward_model, 'disable_retrieval_after', None),
-                              compute_f1=True)
+    curriculum_config = config.reward_model.get('adaptive_curriculum', {})
+    redundancy_config = config.reward_model.get('redundancy_penalty', {})
+    reward_fn = RewardManager(
+        tokenizer=tokenizer,
+        num_examine=0,
+        adaptive_curriculum=curriculum_config.get('enable', True),
+        alpha_max=curriculum_config.get('alpha_max', 0.2),
+        ema_beta=curriculum_config.get('ema_beta', 0.9),
+        compute_f1=config.reward_model.get('compute_f1', False),
+        print_prob_inverse=config.reward_model.get('print_prob_inverse', 32),
+        redundancy_penalty=redundancy_config.get('enable', True),
+        duplicate_query_penalty=redundancy_config.get('duplicate_query', 0.02),
+        no_novel_document_penalty=redundancy_config.get('no_novel_document', 0.01),
+        max_redundancy_penalty=redundancy_config.get('max_penalty', 0.05),
+    )
+    curriculum_state_path = os.path.join(local_path, 'reward_manager_state.json')
+    if os.path.isfile(curriculum_state_path):
+        with open(curriculum_state_path, 'r', encoding='utf-8') as state_file:
+            reward_fn.load_state_dict(json.load(state_file))
+        print(f'Loaded adaptive curriculum state from {curriculum_state_path}')
 
-    # Note that we always use function-based RM for validation
-    val_reward_fn = RewardManager(tokenizer=tokenizer, num_examine=1, structure_format_score=0, retrieval_score=0, format_penalty=0, compute_f1=False)
+    # Validation is always the strict terminal task score without auxiliary reward.
+    val_reward_fn = RewardManager(
+        tokenizer=tokenizer,
+        num_examine=1,
+        adaptive_curriculum=False,
+        compute_f1=False,
+        print_prob_inverse=config.reward_model.get('print_prob_inverse', 32),
+        redundancy_penalty=False,
+    )
 
     resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
     trainer = RayPPOTrainer(config=config,

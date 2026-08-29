@@ -166,16 +166,148 @@ def extract_information_blocks(text: str) -> list[str]:
     return [match.strip() for match in matches]
 
 
-def is_retrieval_correct(text: str, golden_answers: list[str]) -> list[str]:
+def contains_answer_token_sequence(text: str, answer: str) -> bool:
+    """Match an answer as a contiguous normalized token sequence, not a substring."""
+    text_tokens = normalize_answer(text).split()
+    answer_tokens = normalize_answer(answer).split()
+    answer_width = len(answer_tokens)
+    if answer_width == 0 or answer_width > len(text_tokens):
+        return False
+
+    return any(
+        text_tokens[start:start + answer_width] == answer_tokens
+        for start in range(len(text_tokens) - answer_width + 1)
+    )
+
+
+def is_retrieval_correct(text: str, golden_answers: list[str]) -> bool:
     seqs = extract_information_blocks(text)
     for seq in seqs:
         for golden_answer in golden_answers:
-            if normalize_answer(golden_answer) in normalize_answer(seq):
+            if contains_answer_token_sequence(seq, golden_answer):
                 return True
     return False
 
 
-def compute_score_em(solution_str, ground_truth, method='strict', structure_format_score=0, final_format_score=0, retrieval_score=0, format_score=0, score=1.):
+def _extract_assistant_content(text: str) -> str:
+    """Exclude prompt examples when inspecting the generated agent trajectory."""
+    matches = list(re.finditer(r"<\|im_start\|>assistant\s*", text))
+    return text[matches[-1].end():] if matches else text
+
+
+def _extract_document_fingerprints(information: str) -> set[str]:
+    """Extract stable document fingerprints from Search-R1 observation text."""
+    starts = list(re.finditer(r"(?m)^Doc\s+\d+\(Title:", information))
+    fingerprints = set()
+    for index, match in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(information)
+        document = information[match.start():end].strip()
+        # Ignore rank changes: the same passage may move from Doc 1 to Doc 2.
+        document = re.sub(r"^Doc\s+\d+", "Doc", document, count=1)
+        fingerprint = " ".join(document.lower().split())
+        if fingerprint:
+            fingerprints.add(fingerprint)
+    return fingerprints
+
+
+def compute_search_redundancy(text: str) -> dict[str, float]:
+    """Measure exact repeated queries and successful rounds with no new docs.
+
+    Retrieval-failure observations contain no ``Doc N(Title: ...)`` blocks and
+    are deliberately ignored, so infrastructure errors do not penalize the
+    policy.
+    """
+    content = _extract_assistant_content(text)
+    action_pattern = re.compile(
+        r"<search>(.*?)</search>\s*<information>(.*?)</information>",
+        re.DOTALL,
+    )
+
+    seen_queries = set()
+    seen_documents = set()
+    duplicate_query_count = 0
+    no_novel_document_count = 0
+    successful_round_count = 0
+    document_occurrence_count = 0
+
+    for query, information in action_pattern.findall(content):
+        documents = _extract_document_fingerprints(information)
+        if not documents:
+            continue
+
+        successful_round_count += 1
+        normalized_query = " ".join(normalize_answer(query).split())
+        if normalized_query in seen_queries:
+            duplicate_query_count += 1
+        seen_queries.add(normalized_query)
+
+        novel_documents = documents - seen_documents
+        if seen_documents and not novel_documents:
+            no_novel_document_count += 1
+        seen_documents.update(documents)
+        document_occurrence_count += len(documents)
+
+    unique_query_ratio = (
+        len(seen_queries) / successful_round_count
+        if successful_round_count else 0.0
+    )
+    unique_document_ratio = (
+        len(seen_documents) / document_occurrence_count
+        if document_occurrence_count else 0.0
+    )
+    return {
+        'duplicate_query_count': float(duplicate_query_count),
+        'no_novel_document_count': float(no_novel_document_count),
+        'successful_round_count': float(successful_round_count),
+        'unique_query_ratio': float(unique_query_ratio),
+        'unique_document_ratio': float(unique_document_ratio),
+    }
+
+
+def compute_adaptive_reward_components(solution_str, ground_truth, compute_f1=False,
+                                       print_prob_inverse=32):
+    """Return the normalized task and process scores used by adaptive curriculum.
+
+    ``task`` is strict task completion: the answer must be correct and the
+    complete agent trajectory must follow the required format. ``aux`` is a
+    generic process score with three levels: invalid format (0), valid format
+    without a useful retrieval hit (0.5), and valid format with a hit (1).
+    """
+    is_valid_format, _ = is_valid_sequence(solution_str)
+    answer = extract_solution(solution_str=solution_str)
+    retrieval_correct = (
+        is_retrieval_correct(solution_str, ground_truth['target'])
+        if is_valid_format else False
+    )
+
+    if answer is None:
+        qa_score = 0.0
+    elif compute_f1:
+        qa_score = float(f1_check(answer, ground_truth['target']))
+    else:
+        qa_score = float(em_check(answer, ground_truth['target']))
+
+    format_score = float(is_valid_format)
+    task_score = qa_score * format_score
+    aux_score = format_score * (0.5 + 0.5 * float(retrieval_correct))
+
+    if print_prob_inverse and random.randint(1, int(print_prob_inverse)) == 1:
+        print("--------------------------------")
+        print(f"Golden answers: {ground_truth['target']}")
+        print(f"Extracted answer: {answer}")
+        print(
+            f"Reward components: task={task_score:.4f}, aux={aux_score:.4f}, "
+            f"valid_format={is_valid_format}, retrieval_hit={retrieval_correct}"
+        )
+        print(f"Solution string: {solution_str}")
+
+    return {
+        'task': task_score,
+        'aux': aux_score,
+    }
+
+
+def compute_score_em(solution_str, ground_truth, method='strict', structure_format_score=0, final_format_score=0, retrieval_score=0, format_score=0, score=1., format_penalty=0., compute_f1=False, print_prob_inverse=32):
     """The scoring function for exact match (EM).
 
     Args:
@@ -190,7 +322,7 @@ def compute_score_em(solution_str, ground_truth, method='strict', structure_form
     if is_valid_format:
         retrieval_correct = is_retrieval_correct(solution_str, ground_truth['target'])
     answer = extract_solution(solution_str=solution_str)
-    do_print = random.randint(1, 64) == 1
+    do_print = random.randint(1, print_prob_inverse) == 1
     
     if do_print:
         print(f"--------------------------------")
@@ -220,7 +352,7 @@ def compute_score_em(solution_str, ground_truth, method='strict', structure_form
         else:
             return final_format_score # 0.1
         
-def compute_score_em_format_retrieval(solution_str, ground_truth, method='strict', structure_format_score=0, final_format_score=0, retrieval_score=0, format_score=0, score=1., format_penalty=0., compute_f1=False):
+def compute_score_em_format_retrieval(solution_str, ground_truth, method='strict', structure_format_score=0, final_format_score=0, retrieval_score=0, format_score=0, score=1., format_penalty=0., compute_f1=False, print_prob_inverse=32):
     """The scoring function for exact match (EM).
 
     Args:
@@ -235,7 +367,7 @@ def compute_score_em_format_retrieval(solution_str, ground_truth, method='strict
     if is_valid_format:
         retrieval_correct = is_retrieval_correct(solution_str, ground_truth['target'])
     answer = extract_solution(solution_str=solution_str)
-    do_print = random.randint(1, 32) == 1
+    do_print = random.randint(1, print_prob_inverse) == 1
     
     if do_print:
         print(f"--------------------------------")

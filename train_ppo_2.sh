@@ -1,7 +1,7 @@
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # 解决碎片化，释放预留显存
 export VLLM_FORCE_MAX_BATCH_SIZE=16                     # 限制vllm最大批次，减少预分配
 export CUDA_VISIBLE_DEVICES=0
-export DATA_DIR='data/nq_search'
+export DATA_DIR='data/nq_hotpotqa_train'
 export WANDB_MODE=offline
 
 
@@ -18,7 +18,7 @@ WAND_PROJECT='Search-R1'
 # export EXPERIMENT_NAME=nq-search-r1-ppo-llama3.1-8b-it-em
 
 export BASE_MODEL='Qwen/Qwen2.5-3B'
-export EXPERIMENT_NAME=nq-search-r1-ppo-qwen2.5-3b-em
+export EXPERIMENT_NAME=nq-hotpotqa-search-r1-ppo-qwen2.5-3b-em
 # export BASE_MODEL='Qwen/Qwen2.5-3B-Instruct'
 # export EXPERIMENT_NAME=nq-search-r1-ppo-qwen2.5-3b-it-em
 # export BASE_MODEL='Qwen/Qwen2.5-7B'

@@ -16,7 +16,7 @@ Single Process Actor
 """
 
 import itertools
-from typing import Iterable, Tuple
+from typing import Iterable, Optional, Tuple
 
 import torch
 from torch import nn
@@ -56,7 +56,12 @@ class DataParallelPPOActor(BasePPOActor):
 
         self.compute_entropy_from_logits = torch.compile(verl_F.entropy_from_logits, dynamic=True)
 
-    def _forward_micro_batch(self, micro_batch, temperature) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _forward_micro_batch(
+        self,
+        micro_batch,
+        temperature,
+        calculate_entropy: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
         """
         Returns: 
             entropy: # (bs, response_len)
@@ -102,8 +107,9 @@ class DataParallelPPOActor(BasePPOActor):
 
                 logits_rmpad.div_(temperature)
 
-                # compute entropy
-                entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
+                entropy_rmpad = None
+                if calculate_entropy:
+                    entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
 
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                 log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
@@ -112,22 +118,26 @@ class DataParallelPPOActor(BasePPOActor):
                 if self.use_ulysses_sp:
                     # gather and unpad for the ulysses sp
                     log_probs = gather_outpus_and_unpad(log_probs, gather_dim=0, unpad_dim=0, padding_size=pad_size)
-                    entropy_rmpad = gather_outpus_and_unpad(entropy_rmpad,
-                                                            gather_dim=0,
-                                                            unpad_dim=0,
-                                                            padding_size=pad_size)
+                    if calculate_entropy:
+                        entropy_rmpad = gather_outpus_and_unpad(entropy_rmpad,
+                                                                gather_dim=0,
+                                                                unpad_dim=0,
+                                                                padding_size=pad_size)
                 # pad back to (bsz, seqlen)
-                full_entropy = pad_input(hidden_states=entropy_rmpad.unsqueeze(-1),
-                                         indices=indices,
-                                         batch=batch_size,
-                                         seqlen=seqlen)
+                if calculate_entropy:
+                    full_entropy = pad_input(hidden_states=entropy_rmpad.unsqueeze(-1),
+                                             indices=indices,
+                                             batch=batch_size,
+                                             seqlen=seqlen)
                 full_log_probs = pad_input(hidden_states=log_probs.unsqueeze(-1),
                                            indices=indices,
                                            batch=batch_size,
                                            seqlen=seqlen)
 
                 # only return response part:
-                entropy = full_entropy.squeeze(-1)[:, -response_length - 1:-1]  # (bsz, response_length)
+                entropy = None
+                if calculate_entropy:
+                    entropy = full_entropy.squeeze(-1)[:, -response_length - 1:-1]  # (bsz, response_length)
                 log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1:-1]  # (bsz, response_length)
 
             else:  # not using rmpad and no ulysses sp
@@ -139,19 +149,38 @@ class DataParallelPPOActor(BasePPOActor):
                 logits.div_(temperature)
                 logits = logits[:, -response_length - 1:-1]  # (bsz, response_length)
                 log_probs = logprobs_from_logits(logits, micro_batch['responses'])
-                entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
+                entropy = verl_F.entropy_from_logits(logits) if calculate_entropy else None
 
             return entropy, log_probs
 
-    def _optimizer_step(self):
+    @staticmethod
+    def _distributed_any(local_flag: bool, device: torch.device) -> bool:
+        """Return whether any data-parallel rank reports ``local_flag``."""
+        flag = torch.tensor(int(local_flag), device=device, dtype=torch.int32)
+        if dist.is_initialized():
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return bool(flag.item())
+
+    def _optimizer_step(self) -> Tuple[torch.Tensor, bool]:
         assert self.config.grad_clip is not None
 
         if isinstance(self.actor_module, FSDP):
             grad_norm = self.actor_module.clip_grad_norm_(max_norm=self.config.grad_clip)
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(self.actor_module.parameters(), max_norm=self.config.grad_clip)
+
+        has_nonfinite_grad = self._distributed_any(
+            local_flag=not torch.isfinite(grad_norm).item(),
+            device=grad_norm.device,
+        )
+        if has_nonfinite_grad:
+            if not dist.is_initialized() or dist.get_rank() == 0:
+                print("\n[WARNING] Non-finite actor gradient norm detected; skipping optimizer update on all ranks.\n")
+            self.actor_optimizer.zero_grad(set_to_none=True)
+            return grad_norm, False
+
         self.actor_optimizer.step()
-        return grad_norm
+        return grad_norm, True
 
     def compute_log_prob(self, data: DataProto) -> torch.Tensor:
         """Compute the log probability of the responses given input_ids, attention_mask and position_ids
@@ -191,7 +220,11 @@ class DataParallelPPOActor(BasePPOActor):
         log_probs_lst = []
         for micro_batch in micro_batches:
             with torch.no_grad():
-                _, log_probs = self._forward_micro_batch(micro_batch, temperature=temperature)
+                _, log_probs = self._forward_micro_batch(
+                    micro_batch,
+                    temperature=temperature,
+                    calculate_entropy=False,
+                )
             log_probs_lst.append(log_probs)
         log_probs = torch.concat(log_probs_lst, dim=0)
 
@@ -223,6 +256,10 @@ class DataParallelPPOActor(BasePPOActor):
         dataloader = batch.split(self.config.ppo_mini_batch_size)
 
         metrics = {}
+        optimizer_steps = 0
+        skipped_loss_updates = 0
+        skipped_grad_updates = 0
+        zero_mask_updates = 0
         for batch_idx, data in enumerate(dataloader):
             # split batch into micro_batches
             mini_batch = data
@@ -235,7 +272,8 @@ class DataParallelPPOActor(BasePPOActor):
                 # split batch into micro_batches
                 micro_batches = mini_batch.split(self.config.ppo_micro_batch_size)
 
-            self.actor_optimizer.zero_grad()
+            self.actor_optimizer.zero_grad(set_to_none=True)
+            skip_optimizer_step = False
 
             for data in micro_batches:
                 data = data.cuda()  # actor device is cpu when using offload
@@ -249,30 +287,52 @@ class DataParallelPPOActor(BasePPOActor):
                 advantages = data['advantages']
 
                 clip_ratio = self.config.clip_ratio
+                clip_ratio_low = self.config.get('clip_ratio_low', None)
+                clip_ratio_high = self.config.get('clip_ratio_high', None)
                 entropy_coeff = self.config.entropy_coeff
 
+                local_zero_mask = response_mask.sum().item() == 0
+                if self._distributed_any(local_zero_mask, response_mask.device):
+                    zero_mask_updates += 1
+                    skip_optimizer_step = True
+                    if not dist.is_initialized() or dist.get_rank() == 0:
+                        print(
+                            "\n[WARNING] Actor micro-batch has no valid response tokens on at least one rank; "
+                            "skipping the optimizer update on all ranks.\n"
+                        )
+                    break
+
                 # all return: (bsz, response_length)
-                entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature)
+                calculate_entropy = entropy_coeff != 0
+                entropy, log_prob = self._forward_micro_batch(
+                    micro_batch=data,
+                    temperature=temperature,
+                    calculate_entropy=calculate_entropy,
+                )
 
                 if not use_gspo:
                     pg_loss, pg_clipfrac, ppo_kl = core_algos.compute_policy_loss(old_log_prob=old_log_prob,
                                                                                 log_prob=log_prob,
                                                                                 advantages=advantages,
                                                                                 eos_mask=response_mask,
-                                                                                cliprange=clip_ratio)
+                                                                                cliprange=clip_ratio,
+                                                                                cliprange_low=clip_ratio_low,
+                                                                                cliprange_high=clip_ratio_high)
                 else:
                     pg_loss, pg_clipfrac, ppo_kl = core_algos.compute_policy_loss_gspo(old_log_prob=old_log_prob,
                                                                                 log_prob=log_prob,
                                                                                 advantages=advantages,
                                                                                 eos_mask=response_mask,
-                                                                                cliprange=clip_ratio)
+                                                                                cliprange=clip_ratio,
+                                                                                cliprange_low=clip_ratio_low,
+                                                                                cliprange_high=clip_ratio_high)
 
-                # compute entropy loss from entropy
-                entropy_loss = verl_F.masked_mean(entropy, response_mask)
-
-                # compute policy loss
-                # 策略损失 = PPO 策略梯度损失项 - 熵损失项 (熵正则化，鼓励探索)。
-                policy_loss = pg_loss - entropy_loss * entropy_coeff
+                if calculate_entropy:
+                    entropy_loss = verl_F.masked_mean(entropy, response_mask)
+                    policy_loss = pg_loss - entropy_loss * entropy_coeff
+                else:
+                    entropy_loss = torch.zeros((), device=pg_loss.device, dtype=pg_loss.dtype)
+                    policy_loss = pg_loss
 
                 if self.config.use_kl_loss:
                     ref_log_prob = data['ref_log_prob']
@@ -288,33 +348,25 @@ class DataParallelPPOActor(BasePPOActor):
 
                 loss = policy_loss / self.gradient_accumulation
 
-                # # 2. 检查 NaN
-                # if torch.isnan(loss) or torch.isinf(loss):
-                #     print(f"发现 NaN Loss!")
-                    
-                #     # 构造 Dummy Loss 以维持分布式同步
-                #     loss = 0.0 * sum(p.sum() for p in self.actor_module.parameters() if p.requires_grad)
+                valid_mask = response_mask.bool()
+                local_nonfinite = (
+                    not torch.isfinite(old_log_prob[valid_mask]).all().item()
+                    or not torch.isfinite(log_prob[valid_mask]).all().item()
+                    or not torch.isfinite(advantages[valid_mask]).all().item()
+                    or not torch.isfinite(pg_loss).item()
+                    or not torch.isfinite(entropy_loss).item()
+                    or not torch.isfinite(loss).item()
+                )
 
-                # 1. 检查当前 GPU 是否出现 NaN/Inf
-                is_local_nan = torch.isnan(loss) or torch.isinf(loss)
-                nan_tensor = torch.tensor(1 if is_local_nan else 0, device=loss.device, dtype=torch.int32)
-
-                # 2. 全局同步：在当前角色（如 Actor）的所有 GPU 间求和
-                # 在 verl 0.1 中，默认的 process group 已经被 Ray 隔离好了，直接用即可
-                if dist.is_initialized():
-                    dist.all_reduce(nan_tensor, op=dist.ReduceOp.SUM)
-
-                # 3. 全局判断：只要当前组内有任何一张卡炸了，全体跳过
-                if nan_tensor.item() > 0:
+                if self._distributed_any(local_nonfinite, loss.device):
+                    skipped_loss_updates += 1
+                    skip_optimizer_step = True
                     if not dist.is_initialized() or dist.get_rank() == 0:
-                        print("\n[🚨 严重警告] 检测到 NaN Loss! 触发全局防御机制，当前 Batch 将使用 Dummy Loss 跳过更新!\n")
-                    
-                    # 4. 构造 Dummy Loss (完美兼容 FSDP)
-                    # 遍历所有 requires_grad 的参数求和乘 0，确保 FSDP 的 backward hook 能正常触发且梯度为 0
-                    dummy_loss = 0.0 * sum(p.sum() for p in self.actor_module.parameters() if p.requires_grad)
-                    
-                    # 替换真实的 loss
-                    loss = dummy_loss
+                        print(
+                            "\n[WARNING] Non-finite actor loss input detected; "
+                            "skipping the optimizer update on all ranks.\n"
+                        )
+                    break
 
                 loss.backward()
 
@@ -326,8 +378,22 @@ class DataParallelPPOActor(BasePPOActor):
                 }
                 append_to_dict(metrics, data)
 
-            grad_norm = self._optimizer_step()
-            data = {'actor/grad_norm': grad_norm.detach().item()}
-            append_to_dict(metrics, data)
-        self.actor_optimizer.zero_grad()
+            if skip_optimizer_step:
+                self.actor_optimizer.zero_grad(set_to_none=True)
+                continue
+
+            grad_norm, step_succeeded = self._optimizer_step()
+            if step_succeeded:
+                optimizer_steps += 1
+                append_to_dict(metrics, {'actor/grad_norm': grad_norm.detach().item()})
+            else:
+                skipped_grad_updates += 1
+
+        append_to_dict(metrics, {
+            'actor/optimizer_steps': optimizer_steps,
+            'actor/skipped_loss_updates': skipped_loss_updates,
+            'actor/skipped_grad_updates': skipped_grad_updates,
+            'actor/zero_mask_updates': zero_mask_updates,
+        })
+        self.actor_optimizer.zero_grad(set_to_none=True)
         return metrics

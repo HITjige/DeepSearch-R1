@@ -110,10 +110,13 @@ PYTHONUNBUFFERED=1 nohup python3 -m verl.trainer.main_ppo_format \
     max_turns=3 \
     retriever.url="http://127.0.0.1:8000/retrieve" \
     retriever.topk=3 \
-    +reward_model.disable_retrieval_after=100 \
-    reward_model.structure_format_score=0.0 \
-    reward_model.retrieval_score=0.0 \
-    +reward_model.format_penalty=-0.2 \
+    reward_model.adaptive_curriculum.enable=false \
+    reward_model.adaptive_curriculum.alpha_max=0.2 \
+    reward_model.adaptive_curriculum.ema_beta=0.9 \
+    reward_model.redundancy_penalty.enable=true \
+    reward_model.redundancy_penalty.duplicate_query=0.02 \
+    reward_model.redundancy_penalty.no_novel_document=0.01 \
+    reward_model.redundancy_penalty.max_penalty=0.05 \
     algorithm.kl_penalty=low_var_kl \
     > $EXPERIMENT_NAME-20260326.log 2>&1 &
 

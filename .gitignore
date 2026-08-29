@@ -8,6 +8,7 @@
 **/*.tar.gz
 **/playground
 **/wandb
+test*
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -87,6 +88,7 @@ target/
 
 # IPython Notebook
 .ipynb_checkpoints
+test.ipynb
 
 # pyenv
 .python-version

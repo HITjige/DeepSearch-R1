@@ -100,13 +100,14 @@ def entropy_from_logits(logits: torch.Tensor):
 
 
 def masked_sum(values, mask, axis=None):
-    """Compute mean of tensor with a masked values."""
-    return (values * mask).sum(axis=axis)
+    """Sum values selected by ``mask`` without propagating masked NaNs/Infs."""
+    valid_values = torch.where(mask.bool(), values, torch.zeros_like(values))
+    return (valid_values * mask).sum(axis=axis)
 
 
 def masked_mean(values, mask, axis=None):
-    """Compute mean of tensor with a masked values."""
-    return (values * mask).sum(axis=axis) / mask.sum(axis=axis)
+    """Mean of values selected by ``mask``, returning zero for an empty mask."""
+    return masked_sum(values, mask, axis=axis) / (mask.sum(axis=axis) + 1e-8)
 
 
 def masked_var(values, mask, unbiased=True):
